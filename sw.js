@@ -1,12 +1,13 @@
 self.window = self; // config.js прошлой версии пишет адрес в window
 importScripts('config.js', 'core.js');
 
-const CACHE = 'plus-one-v2';
-const FILES = ['./', 'app.js', 'core.js', 'style.css', 'config.js', 'manifest.webmanifest',
+const CACHE = 'plus-one-v5';
+// ?v= как в index.html: чтобы после обновления новая страница не взяла старый файл из кэша браузера
+const FILES = ['./', 'app.js?v=5', 'core.js?v=5', 'style.css?v=5', 'config.js', 'manifest.webmanifest',
   'fonts/unbounded-cyrillic.woff2', 'fonts/unbounded-latin.woff2', 'icons/192.png'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -19,7 +20,8 @@ self.addEventListener('activate', e => {
 self.addEventListener('fetch', e => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  e.respondWith(fetch(e.request).then(res => {
+  const fresh = e.request.mode === 'navigate' ? fetch(e.request) : fetch(e.request, { cache: 'no-cache' });
+  e.respondWith(fresh.then(res => {
     if (res.ok) {
       const copy = res.clone();
       e.waitUntil(caches.open(CACHE).then(c => c.put(e.request, copy)));
@@ -57,7 +59,7 @@ self.addEventListener('push', e => {
 // Напоминание могло пролежать в пути, а отметка уже сделана на телефоне: тогда текст другой.
 async function textFor(d, before) {
   if (d.tag !== 'remind' || !d.date) return d;
-  const state = await db.get('state');
+  const state = normalize(await db.get('state'));
   if (!state) return d;
   const days = mergeDays(state.me.days, before), e = days[d.date];
   if (e?.status) {
@@ -68,7 +70,7 @@ async function textFor(d, before) {
   if (d.until && today() > d.until) {
     const t = today();
     if (days[t]?.status) return { title: 'За сегодня уже отмечено', body: 'Ничего делать не надо.' };
-    const n = stats(days, state.start, t).target;
+    const n = compute(state, before).g.target;
     return { title: `Сегодня ${n} ${pushups(n)}`, body: 'Начался новый день.' };
   }
   return d;

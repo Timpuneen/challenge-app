@@ -24,19 +24,75 @@ function local(at, zone) {
   return { day: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}` };
 }
 
-/* ───────── правила челленджа (та же функция есть в Code.gs) ───────── */
-function stats(days, start, today) {
-  let streak = 0, best = 0, total = 0, target = 1;
+/* ───────── правила челленджа (та же функция есть в Code.gs) ─────────
+ * Число на день (level) у всех общее и никогда не уменьшается. Стрик считается отдельно.
+ *   все сделали                          → стрик +1, число +1
+ *   кто-то по уважительной, остальные ок → стрик и число стоят
+ *   у кого-то нет отметки                → стрик 0, число стоит: завтра столько же
+ * Участник в счёте со дня входа (включительно) и до дня выхода.
+ * m.today: какой у участника сейчас день (для друзей на момент последней связи с таблицей). Про дни начиная с него
+ * ещё ничего не известно, поэтому пропуском их не считаем, а предполагаем, что он успеет (guess). */
+function groupStats(members, start, now) {
   const list = [];
-  for (let d = start; d <= today; d = shift(d, 1)) {
-    target = streak + 1;
-    const e = days[d] || {};
-    const st = e.status || '';
-    if (st === 'done') { total += target; streak++; best = Math.max(best, streak); }
-    else if (st !== 'excused' && d < today) streak = 0;
-    list.push({ target, ...e, date: d, status: st });
+  let end = now, streak = 0, best = 0, level = 1, sure = 1, guess = [];
+  for (const m of members) if (!m.left && m.today > end) end = m.today;
+  const out = { streak: 0, best: 0, target: 1, sure: 1, guess: [] };
+  for (let d = start; d <= end; d = shift(d, 1)) {
+    const row = { date: d, target: level, streak, state: '', missed: [], waiting: [] };
+    const before = streak;
+    if (d === now) { out.guess = guess.slice(); out.sure = sure; } // sure: число, если ожидаемые отметки так и не придут
+    let done = 0, excused = 0;
+    for (const m of members) {
+      if (m.left && d >= m.left) continue;
+      const st = m.days[d]?.status;
+      if (st === 'done') done++;
+      else if (st === 'excused') excused++;
+      else if (m.joined && d < m.joined) continue;
+      else if (d >= m.today) row.waiting.push(m.id);
+      else row.missed.push(m.id);
+    }
+    if (row.missed.length || !(done || excused || row.waiting.length)) { row.state = 'missed'; streak = 0; }
+    else {
+      row.state = row.waiting.length ? 'open' : excused ? 'frozen' : 'done';
+      if (!excused) { streak++; level++; }
+      if (row.state === 'open') guess = guess.concat(row.waiting);
+      else { best = Math.max(best, streak); if (!excused) sure++; }
+    }
+    row.frozen = excused > 0;
+    list.push(row);
+    if (d === now) Object.assign(out, { streak: row.state === 'open' ? before : streak, best, target: row.target });
   }
-  return { streak, best, total, target, list };
+  out.list = list;
+  out.next = level;
+  return out;
+}
+
+// Личная статистика. targets: число на каждый день, нужно для старых отметок, где не записано, сколько сделано.
+function personalStats(m, start, targets) {
+  const s = { streak: 0, best: 0, total: 0, done: 0, excused: 0, missed: 0 };
+  for (let d = start; d <= m.today && !(m.left && d >= m.left); d = shift(d, 1)) {
+    const e = m.days[d] || {};
+    if (e.status === 'done') { s.done++; s.total += e.count || targets[d] || 1; s.streak++; s.best = Math.max(s.best, s.streak); }
+    else if (e.status === 'excused') s.excused++;
+    else if (d < m.today) { s.streak = 0; if (!m.joined || d >= m.joined) s.missed++; }
+  }
+  return s;
+}
+
+// Состояние от прошлой версии приложения или таблицы: там был один friend и не было размера
+function normalize(s) {
+  if (s?.me) { s.friends ||= s.friend ? [s.friend] : []; s.size ||= 2; }
+  return s;
+}
+
+function compute(state, pending) {
+  const now = today();
+  const me = { ...state.me, days: mergeDays(state.me.days, pending), today: now, tz };
+  const members = [me, ...state.friends];
+  const g = groupStats(members, state.start, now);
+  const targets = Object.fromEntries(g.list.map(r => [r.date, r.target]));
+  for (const m of members) m.stats = personalStats(m, state.start, targets);
+  return { now, g, me, members, targets, active: members.filter(m => !m.left), total: members.reduce((n, m) => n + m.stats.total, 0) };
 }
 
 // Неотправленные изменения поверх того, что пришло из таблицы
@@ -44,7 +100,7 @@ function mergeDays(days, pending) {
   const out = { ...days };
   for (const p of Object.values(pending)) {
     const e = { ...out[p.date] };
-    if (p.mark) Object.assign(e, { status: p.mark.status, reason: p.mark.reason, at: p.mark.at, tz: p.mark.tz, received: '' });
+    if (p.mark) Object.assign(e, { status: p.mark.status, reason: p.mark.reason, count: p.mark.count, at: p.mark.at, tz: p.mark.tz, received: '' });
     if (p.note !== undefined) e.note = p.note;
     out[p.date] = e;
   }
@@ -173,7 +229,7 @@ function syncAll({ onlyPending = false } = {}) {
       await db.sent(p);
     }
     state ||= await api(key, 'state');
-    if (await db.get('key') === key) await db.set('state', state);
+    if (await db.get('key') === key) await db.set('state', normalize(state));
     return out;
   });
 }

@@ -13,10 +13,10 @@ let pending = {};   // отметки, ещё не дошедшие до таб�
 async function load() {
   for (const k of ['key', 'state', 'endpoint', 'vapid', 'joining', 'owner']) mem[k] = await db.get(k);
   key = store.get('key');
-  state = store.get('state');
+  state = mem.state = normalize(store.get('state'));
   pending = await db.pending();
 }
-let feedLimit = 14;
+let feedLimit = 7;
 let installEvent = null;
 let lostKey = '';
 let loginMode = 'create';
@@ -47,8 +47,8 @@ async function change(action, data) {
 }
 
 function setState(s) {
-  state = s;
-  return store.set('state', s);
+  state = normalize(s);
+  return store.set('state', state);
 }
 
 let syncing = null;
@@ -68,6 +68,10 @@ function sync() {
         loginMode = 'key'; skipInstall = true;
         if (sheet.open) closeSheet();
       }
+      if (err.code === 'left') { // вышел сам с другого телефона или убрали друзья
+        await forget();
+        if (sheet.open) closeSheet();
+      }
       if (err.code !== 'network' && err.message !== shownError) toast(shownError = err.message);
     }
     await load().catch(() => {});
@@ -84,7 +88,17 @@ function wakeLater() {
 }
 
 const myDays = () => mergeDays(state.me.days, pending);
-const mark = (status, reason = '') => ({ status, reason, at: Date.now(), tz });
+// count: сколько отжиманий сделано. Общее число могло потом измениться, а сделанное остаётся сделанным.
+const mark = (status, reason = '', date = today()) =>
+  ({ status, reason, count: status === 'done' ? compute(state, pending).targets[date] || 1 : 0, at: Date.now(), tz });
+
+// Этот телефон больше не связан с участником
+async function forget() {
+  lostKey = ''; loginMode = 'create'; skipInstall = true;
+  await db.clearPending().catch(() => {});
+  for (const k of ['key', 'state', 'endpoint', 'vapid', 'joining', 'owner']) await store.set(k, null);
+  key = state = null; pending = {};
+}
 
 async function save(date, patch) {
   try { await db.queue(date, patch); } catch { return toast('Телефон не даёт сохранить отметку. Проверь свободное место'); }
@@ -153,18 +167,22 @@ function renderInstall() {
     <button class="link" data-do="skip">Продолжить в браузере</button></div>`;
 }
 
+const sizes = (now, min = 1) => `<fieldset class="sizes"><legend>Сколько вас</legend><div>${[1, 2, 3, 4].map(n =>
+  `<label><input type="radio" name="size" value="${n}" ${n === now ? 'checked' : ''} ${n < min ? 'disabled' : ''}><span>${n === 1 ? 'Соло' : n}</span></label>`).join('')}</div></fieldset>`;
+
 function renderLogin() {
-  const old = Object.fromEntries([...app.querySelectorAll('input')].map(i => [i.name, i.value]));
+  const old = Object.fromEntries([...app.querySelectorAll('input:not([type=radio]), input:checked')].map(i => [i.name, i.value]));
   const m = loginMode;
   app.innerHTML = `<form class="stack start" data-form="login">
-    <h1>${{ create: 'Начать челлендж', join: 'Войти в группу друга', key: 'Вернуться по ключу' }[m]}</h1>
+    <h1>${{ create: 'Начать челлендж', join: 'Войти в группу', key: 'Вернуться по ключу' }[m]}</h1>
     ${m !== 'key' ? `<label class="f">Как тебя зовут<input name="name" maxlength="20" required autocomplete="given-name" value="${esc(old.name)}"></label>` : ''}
-    ${m === 'create' ? `<label class="f">Первый день<input name="start" type="date" required value="${esc(old.start || today())}"></label>` : ''}
-    ${m === 'join' ? '<label class="f">Код группы<input class="up" name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="8" placeholder="6 символов"></label>' : ''}
-    ${m === 'key' ? '<label class="f">Ключ входа<input class="up" name="key" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20" placeholder="Он есть в настройках" value="${esc(lostKey)}"></label>' : ''}
-    <button class="btn main">${{ create: 'Создать группу', join: 'Войти', key: 'Войти' }[m]}</button>
+    ${m === 'create' ? `${sizes(+old.size || 2)}<p class="small soft">Размер можно поменять потом. В группе стрик общий: он растёт, когда сделали все.</p>
+      <label class="f">Первый день<input name="start" type="date" required value="${esc(old.start || today())}"></label>` : ''}
+    ${m === 'join' ? '<label class="f">Код группы<input class="up" name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="8" placeholder="6 символов"></label><p class="small soft">День входа уже считается: отметься сегодня до полуночи, иначе общий стрик сбросится.</p>' : ''}
+    ${m === 'key' ? `<label class="f">Ключ входа<input class="up" name="key" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="20" placeholder="Он есть в настройках" value="${esc(lostKey)}"></label>` : ''}
+    <button class="btn main">${m === 'create' ? 'Начать' : 'Войти'}</button>
     <div>
-      ${m !== 'create' ? '<p><button type="button" class="link" data-mode="create">Создать новую группу</button></p>' : ''}
+      ${m !== 'create' ? '<p><button type="button" class="link" data-mode="create">Начать новый челлендж</button></p>' : ''}
       ${m !== 'join' ? '<p><button type="button" class="link" data-mode="join">У меня есть код группы</button></p>' : ''}
       ${m !== 'key' ? '<p><button type="button" class="link" data-mode="key">Я уже участвую, есть ключ</button></p>' : ''}
     </div></form>`;
@@ -172,62 +190,79 @@ function renderLogin() {
 
 const GEAR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="3"/><circle cx="8" cy="17" r="3"/></svg>';
 
+const solo = () => state.size === 1;
+const streakWord = () => solo() ? 'Стрик' : 'Общий стрик';
+const names = (c, ids) => ids.map(id => esc(c.members.find(m => m.id === id).name)).join(', ');
+
 function renderHome() {
   const t = today(), scroll = ladderDay === t ? $('.ladder')?.scrollLeft : null;
   const top = `<div class="top"><p class="soft">${t >= state.start ? `День ${between(state.start, t) + 1}, ` : ''}${nice(t)}</p>
     <button class="icon" data-do="settings" aria-label="Настройки">${GEAR}</button></div>`;
-  const me = stats(myDays(), state.start, t);
-  const f = state.friend;
-  const fr = f && stats(f.days, state.start, f.today);
+  const c = compute(state, pending);
 
-  const html = top + hero(me, t) + pushNotice() + duel(me, fr, t) + (t >= state.start ? ladder(me, fr, t) + feed(me, fr) : '') +
+  const html = top + hero(c, t) + pushNotice() + team(c, t) + (t >= state.start ? ladder(c, t) + feed(c) : '') +
     (offline || Object.keys(pending).length && !syncing ? `<p class="soft small" style="margin-top:16px">Нет связи с таблицей. ${Object.keys(pending).length ? laterText() : 'Показываю последнее, что загрузилось.'}</p>` : '');
-  if (html === shownHtml && $('.ladder')) return;
+  if (html === shownHtml && app.querySelector('.top')) return;
   app.innerHTML = shownHtml = html;
   ladderDay = t;
   const l = $('.ladder');
-  if (l) l.scrollLeft = scroll ?? Math.max(0, me.list.length * 20 - l.clientWidth + 90);
+  if (l) l.scrollLeft = scroll ?? Math.max(0, (between(state.start, t) + 1) * LW - l.clientWidth + 90);
 }
 
 const laterText = () => 'Отметка сохранена на телефоне. ' + (canWake ? 'Отправлю сам, когда появится сеть, приложение можно закрыть.'
   : pushHere() ? 'Отправлю, когда появится сеть: при следующем уведомлении или как только откроешь приложение.'
   : 'Отправлю, когда появится сеть и откроешь приложение. Включи уведомления, тогда смогу и в фоне.');
 
-function hero(me, t) {
+function hero(c, t) {
   if (t < state.start) return `<section class="hero"><div class="num">${between(t, state.start)}</div>
     <p class="what">${plural(between(t, state.start), 'день', 'дня', 'дней')} до старта</p><p class="sub">Начинаем ${nice(state.start)}.</p></section>`;
-  const e = me.list.at(-1), n = e.target;
+  const { g, me } = c, n = g.target, e = me.days[t] || {};
+  const row = g.list.find(r => r.date === t), prev = g.list.find(r => r.date === shift(t, -1));
   const num = `<div class="num ${n > 99 ? 'long' : ''}">${n}</div>`;
   const note = e.note ? `<p class="sub">${esc(e.note)}</p>` : '';
-  if (!e.status) return `<section class="hero">${num}<p class="what">${pushups(n)} сегодня</p>${note}
+  const others = row.waiting.filter(id => id !== me.id);
+  // Почему сегодня именно столько
+  let why = '';
+  const guess = [...new Set(g.guess)];
+  if (guess.length) why = offline ? 'Нет связи, поэтому число может измениться, когда она появится.'
+    : `Ещё ждём за прошлый день: ${names(c, guess)}. Без отметки сегодня будет ${g.sure}, а стрик начнётся заново.`;
+  else if (prev?.state === 'missed' && prev.streak) why = prev.missed.length === 1 && prev.missed[0] === me.id
+    ? 'Вчера не было твоей отметки: стрик начинаем заново, число прежнее.' : `Вчера нет отметки: ${names(c, prev.missed)}. Стрик начинаем заново, число прежнее.`;
+  why = `<p class="sub"><b>${streakWord()}: ${g.streak}</b></p>${why ? `<p class="sub">${why}</p>` : ''}`;
+
+  if (!e.status) return `<section class="hero">${num}<p class="what">${pushups(n)} сегодня</p>${why}${note}
     <div class="acts"><button class="btn main" data-do="done">Выполнил</button>
       <button class="btn wide" data-do="excused">Уважительная причина</button>
       <button class="link wide" data-day="${t}">${e.note ? 'Изменить заметку' : 'Добавить заметку о дне'}</button></div></section>`;
-  const text = {
-    done: [`${pushups(n)}, готово`, `Завтра ${n + 1}.`],
-    excused: ['Уважительная причина', `${e.reason ? esc(e.reason.replace(/[.\s]+$/, '')) + '. ' : ''}Стрик цел, завтра снова ${n}.`],
-  }[e.status];
+
+  const tomorrow = row.state === 'missed' ? `Без отметки: ${names(c, row.missed)}. Стрик сброшен, завтра снова ${n}.`
+    : others.length ? `Ждём: ${names(c, others)}. Если успеют все, завтра ${row.frozen ? `снова ${n}` : n + 1}.`
+    : row.frozen ? `Стрик цел, завтра снова ${n}.` : `${solo() || c.active.length < 2 ? '' : 'Сделали все! '}Завтра ${n + 1}.`;
+  // Число выросло уже после отметки: до таблицы дошла вчерашняя отметка друга
+  const did = e.count || n, more = e.status === 'done' && did < n;
   const wait = pending[t]?.mark ? (offline ? ', ждёт сети' : ', отправляю') : '';
-  return `<section class="hero ${e.status}">${num}<p class="what">${text[0]}</p><p class="sub">${text[1]}</p>
-    ${e.at ? `<p class="sub">Отмечено: ${markTime(e, true, t)}${wait}</p>` : ''}${note}
-    <div class="acts"><button class="btn wide" data-day="${t}">${e.note ? 'Изменить' : 'Изменить или добавить заметку'}</button></div></section>`;
+  return `<section class="hero ${e.status}">${num}<p class="what">${e.status === 'done' ? `${pushups(n)}, готово` : 'Уважительная причина'}</p>
+    <p class="sub"><b>${streakWord()}: ${g.streak}</b></p>
+    ${more ? `<p class="sub">Ты сделал ${did}, но пришла отметка за прошлый день и число выросло. День засчитан, а если хочешь честно, доделай ещё ${n - did}.</p>` : ''}
+    ${e.reason ? `<p class="sub">${esc(e.reason)}</p>` : ''}<p class="sub">${tomorrow}</p>
+    ${e.at ? `<p class="sub">Отмечено: ${markTime(e, me, t)}${wait}</p>` : ''}${note}
+    <div class="acts">${more ? `<button class="btn main" data-do="done">Доделал, всего ${n}</button>` : ''}
+      <button class="btn wide" data-day="${t}">${e.note ? 'Изменить' : 'Изменить или добавить заметку'}</button></div></section>`;
 }
 
-/* Время отметки. Если часы у вас показывают разное, пишем оба. */
-function bothTimes(at, zone, other, mine, show) {
-  const a = local(at, zone), b = local(at, other), same = a.day === b.day;
-  return show(a) + (same && a.time === b.time ? '' : `, у ${mine ? 'друга' : 'тебя'} ${same ? b.time : show(b)}`);
+/* Время глазами обоих. Если часы показывают разное, пишем оба.
+ * У чужой отметки: её время и «у тебя». У своей: моё время и время друзей, у кого часы другие. */
+function bothTimes(at, m, zone, show) {
+  const a = local(at, zone);
+  const other = z => { const b = local(at, z); return b.day === a.day ? (b.time === a.time ? '' : b.time) : show(b); };
+  if (m.id !== state.me.id) { const x = other(tz); return show(a) + (x && `, у тебя ${x}`); }
+  const friends = state.friends.filter(f => !f.left), diff = friends.map(f => [f.name, other(f.tz)]).filter(x => x[1]);
+  if (!diff.length) return show(a);
+  return show(a) + (friends.length === 1 ? `, у друга ${diff[0][1]}` : ` (${diff.map(([n, x]) => `${esc(n)}: ${x}`).join(', ')})`);
 }
-function markTime(e, mine, day) {
-  if (!e.at) return '';
-  const fz = state.friend?.tz;
-  return bothTimes(e.at, e.tz || (mine ? tz : fz), mine ? fz || e.tz || tz : tz, mine, x => (x.day === day ? '' : nice(x.day) + ' в ') + x.time);
-}
-function updated(at, mine) {
-  if (!Date.parse(at)) return 'ещё не было';
-  const fz = state.friend?.tz || tz;
-  return bothTimes(Date.parse(at), mine ? tz : fz, mine ? fz : tz, mine, x => (x.day === today() ? 'сегодня' : nice(x.day)) + ' в ' + x.time);
-}
+const markTime = (e, m, day) => e.at ? bothTimes(e.at, m, e.tz || m.tz, x => (x.day === day ? '' : nice(x.day) + ' в ') + x.time) : '';
+const updated = m => Date.parse(m.updated)
+  ? bothTimes(Date.parse(m.updated), m, m.tz, x => (x.day === today() ? 'сегодня' : nice(x.day)) + ' в ' + x.time) : 'ещё не было';
 
 const pushHere = () => !!state.me.endpoint && state.me.endpoint === store.get('endpoint');
 
@@ -241,83 +276,107 @@ function pushNotice() {
 }
 
 const STATUS = { done: 'готово', excused: 'уважительная причина' };
+// Цвет участника: я всегда синий, остальные по порядку входа
+const color = (c, m) => m.left ? 'mx' : 'm' + c.active.findIndex(x => x.id === m.id);
+const cells = list => `<dl class="stats">${list.map(([v, k]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>`;
 
-function duel(me, fr, t) {
-  const col = (cls, who, s, day, mine) => {
-    const e = s.list.find(d => d.date === day);
-    return `<div class="${cls}"><p class="who">${esc(who.name)}</p>
-    <p class="small soft">${e?.status ? ['Сегодня: ' + STATUS[e.status], markTime(e, mine, day)].filter(Boolean).join(', ') : 'Сегодня отметки пока нет'}</p>
-    <dl><div><dt>стрик</dt><dd>${s.streak}</dd></div><div><dt>всего отжиманий</dt><dd>${s.total}</dd></div>
-    <div><dt>лучший стрик</dt><dd>${s.best}</dd></div></dl>
-    <p class="small soft upd">Последняя запись в таблицу: ${updated(who.updated, mine)}</p></div>`;
-  };
-  return `<section class="block duel">${col('a', state.me, me, t, true)}
-    ${fr ? col('b', state.friend, fr, state.friend.today, false)
-      : `<div class="b"><p class="who">Ждём друга</p><p class="small soft">Код группы</p><p class="code">${esc(state.group)}</p>
-         <button class="btn in" data-do="share">Позвать</button></div>`}</section>`;
+/* Общий счёт и кто сегодня отметился. Личная статистика открывается по нажатию на человека. */
+function team(c, t) {
+  const rows = c.active.map(m => {
+    const e = m.days[m.today];
+    return `<button class="member ${color(c, m)}" data-member="${m.id}"><span class="dot ${e?.status || 'none'}"></span>
+      <span><b class="who">${esc(m.name)}</b>
+      <span>${e?.status ? [STATUS[e.status], markTime(e, m, m.today)].filter(Boolean).join(', ') : 'сегодня отметки пока нет'}</span>
+      <span class="small soft">Запись в таблицу: ${updated(m)}</span></span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg></button>`;
+  }).join('');
+  const free = state.size - c.active.length;
+  return `<section class="block">${cells([[c.g.streak, solo() ? 'стрик' : 'общий стрик'], [c.g.best, 'лучший'], [c.total, solo() ? 'всего' : 'всего вместе']])}
+    <div class="members">${rows}</div>
+    ${free > 0 ? `<div class="invite"><p class="small soft">${free === 1 ? 'Ждём ещё одного' : `Ждём ещё ${free}`}. Код группы</p><p class="code">${esc(state.group)}</p>
+      <button class="btn in" data-do="share">Позвать</button></div>` : ''}</section>`;
 }
 
-/* Лесенка: вверх мои дни, вниз дни друга. Бледным показано, что впереди. */
-function ladder(me, fr, t) {
-  const W = 20, n = Math.max(me.list.length + 7, 16);
-  const series = s => {
-    const out = s.list.map(d => ({ ...d }));
-    let next = s.streak + 1;
-    if (out.length && !out.at(-1).status) next++;
-    while (out.length < n) out.push({ target: next++, future: true });
-    return out;
-  };
-  const a = series(me), b = fr ? series(fr) : [];
-  const max = Math.max(8, ...a.map(d => d.target), ...b.map(d => d.target));
-  const H = 92, mid = H + 4, px = v => Math.max(4, v / max * H);
-  const bar = (d, i, up, c) => {
-    const x = i * W + 3, w = W - 6, h = px(d.target), y = up ? mid - 3 - h : mid + 21;
-    if (d.future) return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}" opacity=".13"/>`;
-    if (d.status === 'done') return `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${c}"/>`;
-    if (d.status === 'excused' || (!d.status && i === (up ? me : fr).list.length - 1))
-      return `<rect x="${x + 1}" y="${y + 1}" width="${w - 2}" height="${Math.max(2, h - 2)}" rx="3" fill="none" stroke="${c}" stroke-width="2" ${d.status ? '' : 'stroke-dasharray="3 3"'}/>`;
-    const cy = up ? mid - 10 : mid + 28, cx = i * W + W / 2;
-    return `<path d="M${cx - 4} ${cy - 4}l8 8m0-8l-8 8" stroke="var(--bad)" stroke-width="2.5" stroke-linecap="round"/>`;
-  };
+function openMember(id) {
+  const c = compute(state, pending), m = c.active.find(x => x.id === id);
+  if (!m) return;
+  const s = m.stats, mine = m.id === c.me.id;
+  sheet.innerHTML = `<div class="stack">
+    <div class="head"><h2>${esc(m.name)}</h2><button type="button" class="link" data-do="close">Закрыть</button></div>
+    ${cells([[s.streak, 'личный стрик'], [s.best, 'лучший'], [s.total, 'всего отжиманий'], [s.done, 'дней сделано'], [s.excused, 'по причине'], [s.missed, 'пропущено']])}
+    ${solo() ? '' : '<p class="small soft">Личный стрик считает только свои дни подряд. Число отжиманий на день одно на всю группу и при сбросе стрика не уменьшается.</p>'}
+    <p class="small soft">Последняя запись в таблицу: ${updated(m)}</p>
+    ${mine || state.owner !== c.me.id ? '' : `<button type="button" class="link bad" data-do="kick" data-id="${m.id}">Убрать из группы</button>`}</div>`;
+  sheet.showModal();
+}
+
+/* Лесенка: столбец это общее число на день, под ним отметки каждого. */
+const LW = 20;
+function ladder(c, t) {
+  const { g } = c, H = 92, base = H + 4, group = c.active.length > 1;
+  const n = Math.max(g.list.length + 7, 16);
+  const days = g.list.map(r => ({ ...r }));
+  for (let next = g.next; days.length < n; next++) days.push({ date: shift(state.start, days.length), target: next, state: 'future' });
+  const max = Math.max(8, ...days.map(d => d.target));
+  const px = v => 9 + v / max * (H - 9); // даже у единицы есть высота, чтобы контур оставался фигурой, а не чёрточкой
+  const now = between(state.start, t);
+  const box = (x, y, w, h, kind, fill) => kind === 'outline'
+    ? `<rect x="${x + 1}" y="${y + 1}" width="${w - 2}" height="${h - 2}" rx="2.5" fill="none" stroke="${fill}" stroke-width="2"/>`
+    : `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3.5" fill="${fill}"${kind === 'solid' ? '' : ` opacity="${kind}"`}/>`;
+  const cross = (x, y, r) => `<path d="M${x - r} ${y - r}l${2 * r} ${2 * r}m0-${2 * r}l-${2 * r} ${2 * r}" stroke="var(--bad)" stroke-width="2.5" stroke-linecap="round"/>`;
   let svg = '';
-  for (let i = 0; i < n; i++) {
-    svg += bar(a[i], i, true, 'var(--me)');
-    if (fr) svg += bar(b[i], i, false, 'var(--friend)');
-    const num = i + 1;
-    if (num === 1 || num % 5 === 0) svg += `<text x="${i * W + W / 2}" y="${mid + 13}" text-anchor="middle">${num}</text>`;
-  }
-  const height = fr ? mid + 21 + H + 2 : mid + 18;
+  days.forEach((d, i) => {
+    const x = i * LW + 3, cx = i * LW + LW / 2, h = Math.round(px(d.target));
+    if (d.state === 'missed') svg += cross(cx, base - 8, 4);
+    else svg += box(x, base - h, LW - 6, h, { done: 'solid', frozen: 'outline', open: i > now ? .14 : .45, future: .14 }[d.state], 'var(--me)');
+    const num = i + 1, near = Math.abs(i - now) === 1 || (num > 99 && Math.abs(i - now) === 2);
+    if (i === now || ((num === 1 || num % 5 === 0) && !near)) svg += `<text x="${cx}" y="${base + 16}" text-anchor="middle"${i === now ? ' class="now"' : ''}>${num}</text>`;
+    if (group) c.active.forEach((m, k) => {
+      const st = m.days[d.date]?.status, y = base + 26 + k * 18, fill = `var(--m${k})`;
+      if (d.date > m.today && !st) return;
+      if (st === 'done') svg += box(x + 1, y, 12, 12, 'solid', fill);
+      else if (st === 'excused') svg += box(x + 1, y, 12, 12, 'outline', fill);
+      else if (m.joined && d.date < m.joined) return;
+      else if (d.date === m.today) svg += box(x + 1, y, 12, 12, .3, fill);
+      else svg += cross(cx, y + 6, 3.5);
+    });
+  });
+  const height = base + (group ? 26 + c.active.length * 18 : 22);
+  const legend = group ? `<p class="legend small">${c.active.map(m => `<span class="${color(c, m)}"><span class="dot"></span>${esc(m.name)}</span>`).join('')}</p>` : '';
   return `<section class="block"><h2>Лесенка</h2><div class="ladder" tabindex="0" role="img"
-    aria-label="Отжимания по дням. ${esc(state.me.name)}: стрик ${me.streak}, всего ${me.total}.${fr ? ` ${esc(state.friend.name)}: стрик ${fr.streak}, всего ${fr.total}.` : ''}">
-    <svg width="${n * W}" height="${height}" viewBox="0 0 ${n * W} ${height}" aria-hidden="true">${svg}</svg></div>
-    <p class="small soft" style="margin-top:10px">${fr ? `Вверх ${esc(state.me.name)}, вниз ${esc(state.friend.name)}. ` : ''}Контур: уважительная причина, крестик: день без отметки.</p></section>`;
+    aria-label="Отжимания по дням. ${streakWord()}: ${g.streak}, лучший: ${g.best}.">
+    <svg width="${n * LW}" height="${height}" viewBox="0 0 ${n * LW} ${height}" aria-hidden="true">${svg}</svg></div>${legend}
+    <p class="small soft" style="margin-top:10px">Полупрозрачный: день ещё идёт. Контур: уважительная причина. Крестик: нет отметки, стрик сброшен.</p></section>`;
 }
 
-function feed(me, fr) {
-  const line = (d, cls, name, mine, last) => {
-    const open = !d.status && d.date === last;
-    const txt = d.status === 'done' ? `${d.target} ${pushups(d.target)}` : d.status === 'excused' ? 'уважительная причина'
-      : open ? 'отметки пока нет' : 'не выполнил';
+const DAY_RESULT = { done: 'сделали все', frozen: 'стрик на месте', missed: 'стрик сброшен', open: 'день идёт' };
+
+function feed(c) {
+  const line = (m, date) => {
+    const d = m.days[date] || {}, mine = m.id === c.me.id;
+    const open = !d.status && date >= m.today;
+    if (date > m.today && !d.status || m.left && date >= m.left) return '';
+    const early = !d.status && !!m.joined && date < m.joined;
+    if (early && !mine) return '';
+    const n = d.count || c.targets[date];
+    const txt = d.status === 'done' ? `${n} ${pushups(n)}` : d.status === 'excused' ? 'уважительная причина'
+      : open ? 'отметки пока нет' : early ? 'до входа в приложение, можно отметить' : 'не выполнил';
     let time = '';
     if (d.status && d.at) {
-      time = 'Отмечено: ' + markTime(d, mine, d.date);
-      if (mine && pending[d.date]?.mark) time += ', ещё не отправлено';
+      time = 'Отмечено: ' + markTime(d, m, date);
+      if (mine && pending[date]?.mark) time += ', ещё не отправлено';
       // Отметка пролежала на телефоне без сети: показываем, когда она дошла
-      else if (d.received - d.at > 6e5) time += `. Дошло: ${bothTimes(d.received, mine ? tz : state.friend.tz, mine ? state.friend?.tz || tz : tz, mine, x => nice(x.day) + ' в ' + x.time)}`;
+      else if (d.received - d.at > 6e5) time += `. Дошло: ${bothTimes(d.received, m, m.tz, x => nice(x.day) + ' в ' + x.time)}`;
     }
-    const body = `<span class="dot"></span><span><p><b>${esc(name)}</b>: ${txt}</p>
+    const body = `<span class="dot ${d.status || (open || early ? 'none' : 'missed')}"></span><span><p><b>${esc(m.name)}</b>: ${txt}</p>
       ${time ? `<p class="small soft">${time}</p>` : ''}
       ${d.reason ? `<p>${esc(d.reason)}</p>` : ''}${d.note ? `<p class="note">${esc(d.note)}</p>` : ''}</span>`;
-    const c = `ent ${cls} ${d.status || (open ? 'none' : 'missed')}`;
-    return mine ? `<button class="${c}" data-day="${d.date}">${body}</button>` : `<div class="${c}">${body}</div>`;
+    const cls = `ent ${color(c, m)}`;
+    return mine ? `<button class="${cls}" data-day="${date}">${body}</button>` : `<div class="${cls}">${body}</div>`;
   };
-  // У друга восточнее новый день мог уже начаться
-  const all = (fr && fr.list.length > me.list.length ? fr : me).list.map(d => d.date).reverse();
-  const rows = all.slice(0, feedLimit).map(date => {
-    const m = me.list.find(x => x.date === date), o = fr && fr.list.find(x => x.date === date);
-    return `<div class="day"><time datetime="${date}">${nice(date)}</time>${m ? line(m, 'a', state.me.name, true, today()) : ''}
-      ${o ? line(o, 'b', state.friend.name, false, state.friend.today) : ''}</div>`;
-  }).join('');
+  const all = c.g.list.slice().reverse();
+  const rows = all.slice(0, feedLimit).map(r => `<div class="day"><p class="head"><time datetime="${r.date}">${nice(r.date)}</time>
+    ${c.members.length > 1 ? `<span class="small soft">${DAY_RESULT[r.state]}</span>` : ''}</p>${c.members.map(m => line(m, r.date)).join('')}</div>`).join('');
   return `<section class="block"><h2>Дни</h2>${rows}${all.length > feedLimit ? '<button class="link more" data-do="more">Показать ещё</button>' : ''}</section>`;
 }
 
@@ -347,9 +406,9 @@ function updateDay() {
   if (!draft.open) return;
   sheet.querySelectorAll('[data-status]').forEach(b => b.setAttribute('aria-pressed', b.dataset.status === draft.status));
   $('#reason').style.display = draft.status === 'excused' ? '' : 'none';
-  $('#hint').textContent = draft.date < today() ? 'Этот день был до установки приложения. Отметить его можно один раз, друг увидит, когда ты это сделал.'
-    : draft.status === 'excused' ? 'Стрик сохранится, завтра будет столько же.'
-    : draft.status ? '' : 'Если до полуночи ничего не выбрать, день не засчитается.';
+  $('#hint').textContent = draft.date < today() ? 'Этот день был до установки приложения. Отметить его можно один раз, время отметки будет видно.'
+    : draft.status === 'excused' ? (solo() ? 'Стрик сохранится, завтра будет столько же.' : 'Общий стрик сохранится, но завтра у всех будет столько же.')
+    : draft.status ? '' : (solo() ? 'Если до полуночи ничего не выбрать, стрик сбросится.' : 'Если до полуночи ничего не выбрать, общий стрик сбросится.');
 }
 function saveDay(v) {
   const note = v.note.trim(), reason = draft.status === 'excused' ? (v.reason || '').trim() : '';
@@ -357,7 +416,7 @@ function saveDay(v) {
   if (note !== draft.wasNote) patch.note = note;
   if (draft.open && (draft.status !== draft.was || reason !== draft.wasReason)) {
     if (!canMark(draft.date, myDays()[draft.date] || {})) { toast('День уже закончился, статус не изменить'); return; }
-    patch.mark = mark(draft.status, reason);
+    patch.mark = mark(draft.status, reason, draft.date);
   }
   closeSheet();
   if (Object.keys(patch).length) save(draft.date, patch);
@@ -365,20 +424,22 @@ function saveDay(v) {
 
 /* ───────── настройки ───────── */
 function openSettings() {
-  const m = state.me;
+  const m = state.me, active = 1 + state.friends.filter(f => !f.left).length;
   sheet.innerHTML = `<form class="stack" data-form="settings">
     <div class="head"><h2>Настройки</h2><button type="button" class="link" data-do="close">Закрыть</button></div>
     <label class="f">Имя<input name="name" maxlength="20" required value="${esc(m.name)}"></label>
     <div class="two"><label class="f">Напоминание<input type="time" name="r1" value="${esc(m.r1)}"></label>
       <label class="f">Последний шанс<input type="time" name="r2" value="${esc(m.r2)}"></label></div>
     <p class="small soft">Придут, только если день ещё не отмечен. Пустое время выключает напоминание. Время пушей в полдень и около 23:55 не меняется.</p>
-    <label class="check"><input type="checkbox" name="friendPush" ${m.friendPush ? 'checked' : ''}>Сообщать, когда друг отметил день</label>
+    ${solo() ? '' : `<label class="check"><input type="checkbox" name="friendPush" ${m.friendPush ? 'checked' : ''}>Сообщать, когда друзья отмечают день</label>`}
+    ${sizes(state.size, active)}
     <button class="btn main">Сохранить</button>
     ${pushHere() ? '<button type="button" class="btn in" data-do="test">Прислать пробное уведомление</button>' : ''}
-    <div><p class="small soft">Код группы</p><p class="code" style="margin-bottom:0">${esc(state.group)}</p></div>
-    <div><p class="small soft">Твой ключ входа. Сохрани его: пригодится, если сменишь телефон. Другу не показывай.</p>
+    ${solo() ? '' : `<div><p class="small soft">Код группы</p><p class="code" style="margin-bottom:0">${esc(state.group)}</p></div>`}
+    <div><p class="small soft">Твой ключ входа. Сохрани его: пригодится, если сменишь телефон. Никому не показывай.</p>
       <p class="code" style="margin-bottom:0">${esc(key)}</p><button type="button" class="link" data-do="copykey">Скопировать ключ</button></div>
-    <button type="button" class="link" data-do="logout">Выйти из группы на этом телефоне</button></form>`;
+    <button type="button" class="link" data-do="logout">Выйти только на этом телефоне</button>
+    <button type="button" class="link bad" data-do="leave">${solo() ? 'Закончить челлендж' : 'Покинуть группу насовсем'}</button></form>`;
   sheet.showModal();
 }
 
@@ -401,6 +462,14 @@ async function busy(btn, fn) {
   try { await fn(); } catch (err) { toast(err.message); } finally { if (btn) btn.disabled = false; }
 }
 
+// Первое нажатие спрашивает, второе делает
+function sure(btn, text) {
+  if (btn.dataset.sure) return true;
+  btn.dataset.sure = 1;
+  btn.textContent = text;
+  return false;
+}
+
 const DO = {
   skip() { skipInstall = true; render(); },
   async install() { installEvent.prompt(); await installEvent.userChoice; installEvent = null; render(); },
@@ -412,19 +481,31 @@ const DO = {
   excused() { openDay(today(), 'excused'); },
   settings: openSettings,
   logout(btn) {
-    if (!btn.dataset.sure) { btn.dataset.sure = 1; btn.textContent = 'Точно выйти? Вернуться можно только по ключу'; return; }
+    if (!sure(btn, 'Точно? Группа продолжит ждать твои отметки, вернуться можно по ключу')) return;
     busy(btn, async () => {
       if (Object.keys(pending).length) throw new Error('Есть неотправленные отметки. Дождись связи и повтори');
       if (pushHere()) await change('subscribe', { sub: null });
       await syncing;
-      lostKey = ''; loginMode = 'create'; skipInstall = true;
-      for (const k of ['key', 'state', 'endpoint', 'vapid', 'joining']) await store.set(k, null);
-      key = state = null;
+      await forget();
       closeSheet(); render(); scrollTo(0, 0);
     });
   },
+  leave(btn) {
+    if (!sure(btn, 'Точно? Вернуться с той же статистикой не получится')) return;
+    busy(btn, async () => {
+      if (Object.keys(pending).length) throw new Error('Есть неотправленные отметки. Дождись связи и повтори');
+      await syncing;
+      try { await inTurn(() => api(key, 'leave')); } catch (err) { if (err.code !== 'left') throw err; }
+      await forget();
+      closeSheet(); render(); scrollTo(0, 0);
+    });
+  },
+  kick(btn) {
+    if (!sure(btn, 'Точно убрать? Стрик дальше пойдёт без него')) return;
+    busy(btn, async () => { await change('leave', { id: btn.dataset.id }); closeSheet(); render(); toast('Готово, место освободилось'); });
+  },
   close: closeSheet,
-  more() { feedLimit += 30; render(); },
+  more() { feedLimit += 14; render(); },
   push: btn => busy(btn, async () => { await enablePush(); render(); toast('Уведомления включены'); }),
   test: btn => busy(btn, async () => { await api(key, 'test'); toast('Отправлено, сейчас придёт'); }),
   copykey: btn => busy(btn, async () => { await navigator.clipboard.writeText(key); toast('Ключ скопирован'); }),
@@ -440,12 +521,13 @@ const DO = {
 
 document.addEventListener('click', e => {
   if (e.target === sheet) { // тап мимо шторки не должен стирать набранный текст
-    const dirty = [...sheet.querySelectorAll('input, textarea')].some(i => i.type === 'checkbox' ? i.checked !== i.defaultChecked : i.value !== i.defaultValue);
+    const dirty = [...sheet.querySelectorAll('input, textarea')].some(i => i.type === 'checkbox' || i.type === 'radio' ? i.checked !== i.defaultChecked : i.value !== i.defaultValue);
     return dirty ? toast('Есть несохранённое. Нажми «Сохранить» или «Закрыть»') : closeSheet();
   }
   const b = e.target.closest('button');
   if (!b) return;
   if (b.dataset.do) DO[b.dataset.do](b);
+  else if (b.dataset.member) openMember(b.dataset.member);
   else if (b.dataset.day) openDay(b.dataset.day);
   else if (b.dataset.mode) { loginMode = b.dataset.mode; renderLogin(); }
   else if (b.dataset.status) { draft.status = draft.status === b.dataset.status ? '' : b.dataset.status; updateDay(); }
@@ -459,7 +541,7 @@ document.addEventListener('submit', e => {
     saveDay(v);
   } else if (form.dataset.form === 'settings') {
     busy(btn, async () => {
-      await change('settings', { name: v.name, r1: v.r1, r2: v.r2, friendPush: !!v.friendPush });
+      await change('settings', { name: v.name, r1: v.r1, r2: v.r2, friendPush: solo() ? state.me.friendPush : !!v.friendPush, size: +v.size });
       closeSheet(); render(); toast('Сохранено');
     });
   } else {
